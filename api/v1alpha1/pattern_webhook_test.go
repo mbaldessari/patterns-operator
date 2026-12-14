@@ -20,9 +20,12 @@ import (
 	"context"
 	"testing"
 
+	admissionv1 "k8s.io/api/admission/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
 func TestValidateCreate_AllowsFirstPattern(t *testing.T) {
@@ -297,5 +300,138 @@ func TestValidateDelete_DeniesWithoutPruneAnnotation(t *testing.T) {
 	_, err := validator.ValidateDelete(context.Background(), p)
 	if err == nil {
 		t.Error("expected error on delete without prune annotation, got nil")
+	}
+}
+
+func ctxWithUser(username string, groups []string) context.Context {
+	return admission.NewContextWithRequest(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			UserInfo: authenticationv1.UserInfo{
+				Username: username,
+				Groups:   groups,
+			},
+		},
+	})
+}
+
+func newTestPattern() *Pattern {
+	return &Pattern{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-pattern",
+			Namespace: "default",
+		},
+		Spec: PatternSpec{
+			ClusterGroupName: "hub",
+			GitConfig: GitConfig{
+				TargetRepo:     "https://github.com/example/repo",
+				TargetRevision: "main",
+			},
+		},
+	}
+}
+
+func TestCheckTrustedRequester_AllowsOperatorSA(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add scheme: %v", err)
+	}
+
+	validator := &PatternValidator{
+		Client:            fake.NewClientBuilder().WithScheme(scheme).Build(),
+		OperatorNamespace: "openshift-operators",
+	}
+
+	ctx := ctxWithUser("system:serviceaccount:openshift-operators:patterns-operator-controller-manager", []string{"system:serviceaccounts"})
+	_, err := validator.ValidateCreate(ctx, newTestPattern())
+	if err != nil {
+		t.Errorf("expected operator SA to be allowed, got: %v", err)
+	}
+}
+
+func TestCheckTrustedRequester_AllowsClusterAdmin(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add scheme: %v", err)
+	}
+
+	validator := &PatternValidator{
+		Client:            fake.NewClientBuilder().WithScheme(scheme).Build(),
+		OperatorNamespace: "openshift-operators",
+	}
+
+	tests := []struct {
+		name   string
+		user   string
+		groups []string
+	}{
+		{"system:masters group", "some-admin", []string{"system:masters", "system:authenticated"}},
+		{"cluster-admins group", "another-admin", []string{"cluster-admins", "system:authenticated"}},
+		{"kube:admin user", "kube:admin", []string{"system:authenticated"}},
+		{"kubeadmin user", "kubeadmin", []string{"system:authenticated"}},
+		{"system:admin user", "system:admin", []string{"system:authenticated"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := ctxWithUser(tt.user, tt.groups)
+			_, err := validator.ValidateCreate(ctx, newTestPattern())
+			if err != nil {
+				t.Errorf("expected %s to be allowed, got: %v", tt.name, err)
+			}
+		})
+	}
+}
+
+func TestCheckTrustedRequester_DeniesUntrustedUser(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add scheme: %v", err)
+	}
+
+	validator := &PatternValidator{
+		Client:            fake.NewClientBuilder().WithScheme(scheme).Build(),
+		OperatorNamespace: "openshift-operators",
+	}
+
+	ctx := ctxWithUser("developer-user", []string{"system:authenticated", "system:authenticated:oauth"})
+	_, err := validator.ValidateCreate(ctx, newTestPattern())
+	if err == nil {
+		t.Error("expected untrusted user to be denied, got nil")
+	}
+}
+
+func TestCheckTrustedRequester_DeniesOnUpdate(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add scheme: %v", err)
+	}
+
+	validator := &PatternValidator{
+		Client:            fake.NewClientBuilder().WithScheme(scheme).Build(),
+		OperatorNamespace: "openshift-operators",
+	}
+
+	p := newTestPattern()
+	ctx := ctxWithUser("developer-user", []string{"system:authenticated"})
+	_, err := validator.ValidateUpdate(ctx, p, p)
+	if err == nil {
+		t.Error("expected untrusted user to be denied on update, got nil")
+	}
+}
+
+func TestCheckTrustedRequester_SkipsWithoutAdmissionContext(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add scheme: %v", err)
+	}
+
+	validator := &PatternValidator{
+		Client:            fake.NewClientBuilder().WithScheme(scheme).Build(),
+		OperatorNamespace: "openshift-operators",
+	}
+
+	_, err := validator.ValidateCreate(context.Background(), newTestPattern())
+	if err != nil {
+		t.Errorf("expected no error when no admission context, got: %v", err)
 	}
 }
